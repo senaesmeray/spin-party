@@ -1,0 +1,436 @@
+<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Spin Party</title><style>*{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;background:#7cc263;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+#app{display:flex;flex-direction:column;align-items:center;height:100%}
+#top{width:100%;max-width:520px;display:flex;align-items:center;gap:6px;padding:8px 10px;background:#34445f;color:#fff}
+#top button{background:#4e6187;color:#fff;border:0;border-radius:9px;padding:7px 10px;font-weight:700;font-size:14px;cursor:pointer}
+#title{font-weight:800;font-size:15px;min-width:74px;text-align:center}.sp{flex:1}
+canvas{display:block;touch-action:none}
+#ov{position:fixed;inset:0;background:#0007;display:flex;align-items:center;justify-content:center}#ov.hide{display:none}
+.card{background:#fff;border-radius:18px;padding:24px 28px;text-align:center;min-width:250px}.card h2{font-size:22px;margin-bottom:6px;color:#34445f}.card p{color:#556;margin-bottom:16px}
+.card button{background:#e85d75;color:#fff;border:0;border-radius:12px;padding:11px 22px;font-size:16px;font-weight:800;cursor:pointer}</style></head><body>
+<div id="app"><div id="top"><button id="prev">‹</button><div id="title">Level 1</div><button id="next">›</button><div class="sp"></div><button id="hint">💡</button><button id="speed">1×</button><button id="restart">↻</button><button id="rand">🎲</button></div>
+<canvas id="c"></canvas></div>
+<div id="ov" class="hide"><div class="card"><h2 id="ovt"></h2><p id="ovp"></p><button id="ovb"></button></div></div>
+<script>
+// ===== Ferris Crowd V1 — core logic (shared by game + offline verifier) =====
+const SEATS = 3; // units (trios) per cabin = 9 people
+const PALETTE = ['B','Y','P','R','G','O'];
+const COLOR_HEX = {B:'#3b82f6',Y:'#f5b70f',P:'#a855f7',R:'#ec4899',G:'#22c55e',O:'#f97316'};
+
+function mulberry(seed){ let s = seed>>>0; return function(){ s=(s+0x6D2B79F5)>>>0; let t=s; t=Math.imul(t^(t>>>15),t|1); t^=t+Math.imul(t^(t>>>7),t|61); return ((t^(t>>>14))>>>0)/4294967296; }; }
+function shuffle(a,r){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(r()*(i+1)); const t=a[i]; a[i]=a[j]; a[j]=t; } return a; }
+
+// A person can leave if it is in the front row (row 0) or touches an empty cell
+// that is connected to the front through empty cells (Bus Jam rule).
+const isP=v=>v!=null&&v!=='#';
+// A trio can leave if it stands on an exit cell (row 0, open column) or touches an empty
+// cell connected to an exit through empty cells. '#' = wall.
+function availableCells(L, grid){
+  const cols=L.cols, rows=L.rows, n=cols*rows, ex=L.exits;
+  const reach=new Uint8Array(n), q=[];
+  for(const x of ex) if(grid[x]==null){ reach[x]=1; q.push(x); }
+  while(q.length){
+    const i=q.pop(), x=i%cols, y=(i/cols)|0;
+    const nb=[x>0?i-1:-1, x<cols-1?i+1:-1, y>0?i-cols:-1, y<rows-1?i+cols:-1];
+    for(const j of nb) if(j>=0&&!reach[j]&&grid[j]==null){reach[j]=1;q.push(j);}
+  }
+  const av=[];
+  for(let i=0;i<n;i++){
+    if(!isP(grid[i])) continue;
+    const x=i%cols, y=(i/cols)|0;
+    if((y===0&&ex.includes(x)) || (x>0&&reach[i-1]) || (x<cols-1&&reach[i+1]) || (y>0&&reach[i-cols]) || (y<rows-1&&reach[i+cols])) av.push(i);
+  }
+  return av;
+}
+
+let _iid=0;
+function newState(L){
+  return { grid:L.grid.slice(), slots:L.cabins.slice(0,L.wheel).map(c=>({c, n:0, id:++_iid})), qi:L.wheel, waiting:[] };
+}
+function cloneState(S){
+  return { grid:S.grid.slice(), slots:S.slots.map(s=>s?{c:s.c,n:s.n,id:s.id}:null), qi:S.qi, waiting:S.waiting.slice() };
+}
+// Person goes to the fullest non-full cabin of its colour (deterministic).
+function pickSlot(S,c){
+  let best=-1;
+  for(let k=0;k<S.slots.length;k++){ const s=S.slots[k]; if(s&&s.c===c&&s.n<SEATS&&(best<0||s.n>S.slots[best].n)) best=k; }
+  return best;
+}
+function assign(L,S,k,ev,src){
+  const s=S.slots[k];
+  ev.push({type:'assign', src, slot:k, id:s.id, color:s.c});
+  s.n++;
+  if(s.n===SEATS) complete(L,S,k,ev);
+}
+function complete(L,S,k,ev){
+  const nc = S.qi<L.cabins.length ? L.cabins[S.qi++] : null;
+  const ns = nc ? {c:nc, n:0, id:++_iid} : null;
+  S.slots[k]=ns;
+  ev.push({type:'complete', slot:k, next: ns?{c:ns.c,id:ns.id}:null});
+  if(!ns) return;
+  let w=0;
+  while(w<S.waiting.length && S.slots[k]===ns && ns.n<SEATS){
+    if(S.waiting[w]===ns.c){ S.waiting.splice(w,1); assign(L,S,k,ev,{kind:'wait', index:w}); }
+    else w++;
+  }
+}
+function applyMove(L,S,i){
+  const c=S.grid[i]; S.grid[i]=null;
+  const ev=[]; const k=pickSlot(S,c);
+  if(k>=0) assign(L,S,k,ev,{kind:'cell', cell:i});
+  else { S.waiting.push(c); ev.push({type:'wait', cell:i, color:c}); }
+  return ev;
+}
+function isDead(L,S){ return S.waiting.length>=L.cap; }
+function isWin(S){ return S.waiting.length===0 && !S.grid.some(isP); }
+
+// Exhaustive DFS with memo. Returns move list, null (proven unsolvable) or undefined (gave up).
+function solve(L, S0, limit){
+  limit=limit||250000; const seen=new Set(); let nodes=0;
+  const key=S=>S.grid.map(v=>isP(v)?'1':'0').join('')+'|'+S.slots.map(s=>s?s.c+s.n:'-').join(',')+'|'+S.qi+'|'+S.waiting.slice().sort().join('');
+  function dfs(S){
+    if(++nodes>limit) throw 'limit';
+    if(isWin(S)) return [];
+    const k=key(S); if(seen.has(k)) return null; seen.add(k);
+    const av=availableCells(L,S.grid);
+    av.sort((a,b)=>(pickSlot(S,S.grid[a])>=0?0:1)-(pickSlot(S,S.grid[b])>=0?0:1));
+    for(const i of av){
+      const S2=cloneState(S); applyMove(L,S2,i);
+      if(isDead(L,S2)) continue;
+      const r=dfs(S2); if(r) return [i].concat(r);
+    }
+    return null;
+  }
+  try { return dfs(cloneState(S0||newState(L))); } catch(e){ return undefined; }
+}
+// Share of random tap sequences that win — rough difficulty signal.
+function randomWinRate(L, runs, seed){
+  const r=mulberry(seed||7); let win=0;
+  for(let t=0;t<runs;t++){
+    const S=newState(L); let dead=false;
+    while(!isWin(S)){ const av=availableCells(L,S.grid); applyMove(L,S,av[Math.floor(r()*av.length)]); if(isDead(L,S)){dead=true;break;} }
+    if(!dead) win++;
+  }
+  return win/runs;
+}
+
+function generateCandidate(p, seed){
+  const r=mulberry(seed);
+  const pal=shuffle(PALETTE.slice(),r).slice(0,p.colors);
+  let cabins=[];
+  for(let i=0;i<p.total;i++) cabins.push(pal[i%p.colors]);
+  for(let g=0; g<50; g++){ shuffle(cabins,r); if(new Set(cabins.slice(0,p.wheel)).size>=Math.min(p.colors,p.wheel)) break; }
+  const people=[];
+  cabins.forEach((c,idx)=>{ for(let s=0;s<SEATS;s++) people.push({c, key: Math.max(0,idx-p.wheel+1) + (r()*2-1)*p.noise}); });
+  people.sort((a,b)=>a.key-b.key);
+  const n=p.cols*p.rows, cols=p.cols, rows=p.rows;
+  const ew=p.exits||cols, e0=Math.floor(r()*(cols-ew+1));
+  const exits=[]; for(let x=e0;x<e0+ew;x++) exits.push(x);
+  const need=people.length, target=n-need-Math.floor(r()*3);
+  let grid, dist, okShape=false;
+  for(let g=0; g<600 && !okShape; g++){
+    grid=new Array(n).fill(null); let w=0;
+    const put=(x,y)=>{ if(x<0||y<0||x>=cols||y>=rows) return; if(y===0&&exits.includes(x)) return; const i=y*cols+x; if(grid[i]!=='#'){grid[i]='#';w++;} };
+    let guard=0;
+    while(w<target-1 && guard++<40){
+      const t=r();
+      if(t<0.3){ // corner / edge notch
+        const cw=1+Math.floor(r()*2), ch=1+Math.floor(r()*3), left=r()<0.5, top=r()<0.35;
+        for(let dy=0;dy<ch;dy++) for(let dx=0;dx<cw;dx++) put(left?dx:cols-1-dx, top?dy:rows-1-dy);
+      } else if(t<0.55){ // side notch in the middle of an edge
+        const y=1+Math.floor(r()*(rows-2)), h=1+Math.floor(r()*2), left=r()<0.5;
+        for(let dy=0;dy<h;dy++) put(left?0:cols-1, y+dy);
+      } else if(t<0.85){ // horizontal bar
+        const y=1+Math.floor(r()*(rows-2)), len=2+Math.floor(r()*Math.min(3,cols-2)), x0=Math.floor(r()*(cols-len+1));
+        for(let dx=0;dx<len;dx++) put(x0+dx,y);
+      } else { // vertical bar
+        const x=Math.floor(r()*cols), len=2+Math.floor(r()*2), y0=1+Math.floor(r()*(rows-len));
+        for(let dy=0;dy<len;dy++) put(x,y0+dy);
+      }
+      if(w>target) break;
+    }
+    if(w>target || w<target-4) continue;
+    dist=new Array(n).fill(-1); const q=[]; exits.forEach(x=>{ if(grid[x]!=='#'){dist[x]=0;q.push(x);} });
+    for(let h=0;h<q.length;h++){ const i=q[h],x=i%cols,y=(i/cols)|0; for(const j of [x>0?i-1:-1,x<cols-1?i+1:-1,y>0?i-cols:-1,y<rows-1?i+cols:-1]) if(j>=0&&dist[j]<0&&grid[j]!=='#'){dist[j]=dist[i]+1;q.push(j);} }
+    let ok=true, free=0; for(let i=0;i<n;i++){ if(grid[i]!=='#'){ free++; if(dist[i]<0) ok=false; } }
+    okShape = ok && free>=need;
+  }
+  if(!okShape) return null;
+  const cells=[]; for(let i=0;i<n;i++) if(grid[i]!=='#') cells.push({i,k:dist[i]+r()*2.5});
+  cells.sort((a,b)=>a.k-b.k);
+  people.forEach((pp,t)=>{ grid[cells[t].i]=pp.c; });
+  return {cols:p.cols, rows:p.rows, wheel:p.wheel, cap:p.cap, exits, cabins, grid};
+}
+// Only returns levels the solver proved solvable.
+function generateLevel(p, seed, opts){
+  opts=opts||{}; let best=null, bestD=1e9;
+  const tries=opts.tries||60;
+  for(let t=0;t<tries;t++){
+    const L=generateCandidate(p, seed*1000+t);
+    if(!L) continue;
+    const sol=solve(L,null,opts.limit||150000);
+    if(!sol) continue;
+    const rate=randomWinRate(L, opts.runs||150, seed+t);
+    const d = rate<p.minRate ? p.minRate-rate : rate>p.maxRate ? rate-p.maxRate : 0;
+    if(d<bestD){ bestD=d; best=Object.assign(L,{rate, solution:sol}); }
+    if(d===0) break;
+  }
+  return best;
+}
+
+const LEVELS=[{"exits":[2,3,4],"cols":5,"rows":5,"wheel":4,"cap":5,"cabins":"YGOPO","grid":"##OYG###OG##OG##POYO.OYPP"},{"exits":[4,5],"cols":6,"rows":6,"wheel":4,"cap":5,"cabins":"RGBOBRGPP","grid":"BRBBBBG####ORPRBRORR##GG#GPGOP..PPPG"},{"exits":[1,2],"cols":6,"rows":7,"wheel":5,"cap":5,"cabins":"BYRPOOPRBGG","grid":"BOYPP##YBOP#PPRRO#R#POBGY#BGBGRORGO.#BRG.G"},{"exits":[1,2,3],"cols":5,"rows":6,"wheel":4,"cap":5,"cabins":"GPYBRRG","grid":"GPRRY##RYRGGGRB#P##B#G.BP.YGR#"},{"exits":[2,3,4],"cols":6,"rows":7,"wheel":4,"cap":5,"cabins":"PRYGBOOBRG","grid":"OPRGR#POOB####GOGB####YRRRPBRYG.BBYG##OGBO"},{"exits":[4,5],"cols":7,"rows":8,"wheel":5,"cap":5,"cabins":"BOGYPPRPGRGBYO","grid":"RORBGO#PP#####GGRGP##G###GBORYYGPYRGYBBPPRPBPOP##YOYOGB."},{"exits":[4,5,6],"cols":7,"rows":7,"wheel":4,"cap":5,"cabins":"ORGPPBRYGYOB","grid":"GPORGRBB##PYBR#ORRB#####YPPP#GOYGYOOBGGYPY..BRO##"},{"exits":[1,2,3],"cols":7,"rows":8,"wheel":4,"cap":5,"cabins":"BPGYRROROOPBGYY","grid":"RYPRROR#ROPPPO#O#RGOYYR#OROGOBPBGYBOGGYBYY#RBYGY##P.B..#"}];
+// ===== Ferris Crowd V1.1 — game / rendering =====
+const W=420, H=900, PSEATS=9;
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+const HX=210, HY=196, R=128, HANG=30, CW=58, CH=52;
+const PLAT_Y=400, WAIT_Y=456, LEG=70;
+const ZONE=Math.asin((LEG-8)/R);           // boarding window: cabin between the two legs
+const OMEGA=Math.PI*2/11;                   // never stops
+let scale=1, dpr=1;
+
+function fit(){
+  const top=document.getElementById('top').offsetHeight;
+  scale=Math.min(window.innerWidth/W, (window.innerHeight-top)/H);
+  dpr=window.devicePixelRatio||1;
+  cv.style.width=(W*scale)+'px'; cv.style.height=(H*scale)+'px';
+  cv.width=W*scale*dpr; cv.height=H*scale*dpr;
+}
+window.addEventListener('resize',fit);
+
+function hexToRgb(h){ const n=parseInt(h.slice(1),16); return [n>>16,(n>>8)&255,n&255]; }
+function mix(h,t,amt){ const a=hexToRgb(h), b=t==='w'?[255,255,255]:[20,20,40]; return `rgb(${a.map((v,i)=>Math.round(v+(b[i]-v)*amt)).join(',')})`; }
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function ease(t){ return t<.5?2*t*t:1-Math.pow(-2*t+2,2)/2; }
+
+function drawPerson(x,y,s,code){
+  const c=COLOR_HEX[code];
+  ctx.fillStyle='rgba(0,0,0,.16)'; ctx.beginPath(); ctx.ellipse(x,y+9*s,7*s,2.5*s,0,0,7); ctx.fill();
+  ctx.fillStyle=c; ctx.strokeStyle=mix(c,'d',.45); ctx.lineWidth=1.4*s;
+  ctx.beginPath(); ctx.moveTo(x-6.5*s,y+8*s); ctx.quadraticCurveTo(x-7*s,y-2*s,x,y-2.5*s); ctx.quadraticCurveTo(x+7*s,y-2*s,x+6.5*s,y+8*s); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle=mix(c,'w',.25); ctx.beginPath(); ctx.arc(x,y-7*s,4.6*s,0,7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#222'; ctx.beginPath(); ctx.arc(x-1.6*s,y-7.4*s,.8*s,0,7); ctx.arc(x+1.6*s,y-7.4*s,.8*s,0,7); ctx.fill();
+}
+function drawTrio(x,y,s,code){
+  drawPerson(x-6.5*s,y-3*s,s*0.82,code); drawPerson(x+6.5*s,y-3*s,s*0.82,code); drawPerson(x,y+3*s,s*0.86,code);
+}
+
+// ---------- state ----------
+let GEN=0, LI=0, L=null, S=null, V=null, speedMul=1, hintCell=-1, hintT=0, over=false, customLevel=false;
+
+function parseLevel(d){ return {cols:d.cols, rows:d.rows, wheel:d.wheel, cap:d.cap, exits:d.exits, cabins:d.cabins.split(''), grid:d.grid.split('').map(ch=>ch==='.'?null:ch)}; }
+
+function start(levelObj){
+  GEN++; L=levelObj; S=newState(L); over=false; hintCell=-1;
+  const cs=Math.min(56, 396/L.cols, (H-WAIT_Y-70)/L.rows);
+  L._cs=cs; L._bx=(W-cs*L.cols)/2; L._by=H-cs*L.rows-12;
+  V={ rot:-Math.PI/2+0.4, cool:[], dock:new Array(L.cap).fill(null), unassigned:[], walkers:[], parts:[], seated:0, total:L.grid.filter(isP).length*3, shake:{}, won:false,
+      slots:S.slots.map(s=>({queue:[{id:s.id,c:s.c,seated:0,incoming:0,pop:0,appear:1}]})) };
+  document.getElementById('title').textContent = customLevel ? 'Rastgele' : 'Level '+(LI+1);
+  hideOv();
+}
+
+function cellPos(i){ const x=i%L.cols, y=(i/L.cols)|0; return {x:L._bx+x*L._cs+L._cs/2, y:L._by+y*L._cs+L._cs/2}; }
+function slotAngle(k){ return V.rot + k*Math.PI*2/L.wheel; }
+function anchor(k){ const a=slotAngle(k); return {x:HX+R*Math.cos(a), y:HY+R*Math.sin(a)}; }
+function seatPos(k,j){ const a=anchor(k), cx=a.x, cy=a.y+HANG+CH/2; return {x:cx-16+(j%3)*16, y:cy-11+((j/3)|0)*15}; }
+function waitPos(idx){ const sz=54, g=6, tw=L.cap*sz+(L.cap-1)*g, x0=(W-tw)/2; return {x:x0+idx*(sz+g)+sz/2, y:WAIT_Y+14}; }
+function walk(color, from, to, dur, arc, onDone){ V.walkers.push({trio:true,color,x0:from.x,y0:from.y,tgt:()=>to,t:0,dur:dur||0.45,arc:arc||40,onDone}); }
+function inZone(k){ return Math.abs(angDiff(slotAngle(k)))<=ZONE; }
+function freeDock(){ return V.dock.indexOf(null); }
+function boardTrio(k, v, color, from, dur, delay){
+  for(let m=0;m<3;m++){
+    const j=v.seated+v.incoming; v.incoming++;
+    V.walkers.push({color,x0:from.x+(m-1)*8,y0:from.y,tgt:()=>seatPos(k,j),t:-(delay||0)-m*0.15,dur:dur,arc:34,onDone:()=>{
+      v.incoming--; v.seated++; V.seated++;
+      if(v.seated===PSEATS) v.pop=0.4;
+      if(V.seated===V.total && !V.won){ V.won=true; over=true; const g=GEN; setTimeout(()=>{ if(g===GEN) winOv(); },900); }
+    }});
+  }
+}
+function lose(msg){ if(over) return; over=true; const g=GEN; setTimeout(()=>{ if(g===GEN) showOv('Bekleme alanı doldu!',msg,'Tekrar dene',()=>start(L)); },900); }
+function toDock(color,id,from){
+  const d=freeDock(); if(d<0){ lose('Gönderdiğin grup için boş slot kalmadı.'); return null; }
+  const ent={color,id,arrived:false}; V.dock[d]=ent;
+  walk(color,from,waitPos(d),0.45,40,()=>{ ent.arrived=true; });
+  return ent;
+}
+
+// ---------- input ----------
+cv.addEventListener('pointerdown', ev=>{
+  if(over) return;
+  const b=cv.getBoundingClientRect(); const x=(ev.clientX-b.left)/scale, y=(ev.clientY-b.top)/scale;
+  const cx=Math.floor((x-L._bx)/L._cs), cy=Math.floor((y-L._by)/L._cs);
+  if(cx<0||cy<0||cx>=L.cols||cy>=L.rows) return;
+  const i=cy*L.cols+cx; if(!isP(S.grid[i])) return;
+  if(!availableCells(L,S.grid).includes(i)){ V.shake[i]=0.35; return; }
+  doMove(i);
+});
+
+function doMove(i){
+  hintCell=-1;
+  const from=cellPos(i);
+  for(const e of applyMove(L,S,i)){
+    if(e.type==='wait'){ const ent=toDock(e.color,null,from); V.unassigned.push(ent); }
+    else if(e.type==='assign'){
+      if(e.src.kind==='cell'){
+        const v=V.slots[e.slot].queue[0];
+        // can sit right now? -> straight to the cabin, otherwise -> dock
+        if(v && !v.empty && v.id===e.id && v.appear>=1 && v.pop<=0 && inZone(e.slot)) boardTrio(e.slot,v,e.color,from,0.55,0);
+        else toDock(e.color,e.id,from);
+      } else { const ent=V.unassigned.splice(e.src.index,1)[0]; if(ent) ent.id=e.id; }
+    }
+    else if(e.type==='complete'){ V.slots[e.slot].queue.push(e.next?{id:e.next.id,c:e.next.c,seated:0,incoming:0,pop:0,appear:0}:{empty:true}); }
+  }
+  if(isDead(L,S)) lose('Slotlardaki grupların hiçbiri dolaptaki kabinlere uymuyor.');
+}
+
+// ---------- update ----------
+function angDiff(a){ let d=(a-Math.PI/2)%(Math.PI*2); if(d>Math.PI) d-=Math.PI*2; if(d<-Math.PI) d+=Math.PI*2; return d; }
+
+function update(dt){
+  for(const w of V.walkers) w.t+=dt*Math.min(speedMul,2)/w.dur;
+  V.walkers=V.walkers.filter(w=>{ if(w.t<1) return true; if(w.onDone) w.onDone(); return false; });
+  for(const k in V.shake){ V.shake[k]-=dt; if(V.shake[k]<=0) delete V.shake[k]; }
+  if(hintT>0){ hintT-=dt; if(hintT<=0) hintCell=-1; }
+
+  V.rot+=dt*OMEGA*speedMul;   // wheel never stops
+
+  for(let k=0;k<L.wheel;k++){
+    const s=V.slots[k], v=s.queue[0];
+    if(!v || v.empty) continue;
+    if(v.appear<1) v.appear=Math.min(1,v.appear+dt*3);
+    if(v.pop>0){ v.pop-=dt; if(v.pop<=0){ burst(k,v.c); s.queue.shift(); } continue; }
+    V.cool[k]=(V.cool[k]||0)-dt*speedMul;
+    if(Math.abs(angDiff(slotAngle(k)))>ZONE || v.appear<1 || V.cool[k]>0) continue;
+    // cabin is between the legs: every dock trio that belongs to it boards, fast
+    const d=V.dock.findIndex(p=>p && p.id===v.id && p.arrived);
+    if(d<0 || v.seated+v.incoming+3>PSEATS) continue;
+    const p=V.dock[d]; V.dock[d]=null;
+    boardTrio(k,v,p.color,waitPos(d),0.35,0);
+    V.cool[k]=0.22;
+  }
+  for(const p of V.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=380*dt; p.life-=dt; }
+  V.parts=V.parts.filter(p=>p.life>0);
+}
+function burst(k,c){ const a=anchor(k); for(let i=0;i<26;i++){ const t=Math.random()*7, sp=80+Math.random()*160; V.parts.push({x:a.x,y:a.y+HANG+CH/2,vx:Math.cos(t)*sp,vy:Math.sin(t)*sp-120,life:.8+Math.random()*.4,c:COLOR_HEX[c]}); } }
+
+// ---------- render ----------
+function render(){
+  ctx.setTransform(scale*dpr,0,0,scale*dpr,0,0);
+  const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#bfe3ff'); g.addColorStop(.43,'#e9f6ff'); g.addColorStop(.47,'#9dd77f'); g.addColorStop(1,'#7cc263');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  // boarding zone glow between the legs
+  const zg=ctx.createRadialGradient(HX,PLAT_Y-20,10,HX,PLAT_Y-20,90); zg.addColorStop(0,'rgba(255,240,150,.55)'); zg.addColorStop(1,'rgba(255,240,150,0)');
+  ctx.fillStyle=zg; ctx.fillRect(HX-LEG,PLAT_Y-110,LEG*2,120);
+
+  // rim + spokes
+  ctx.strokeStyle='#e85d75'; ctx.lineWidth=5; ctx.beginPath(); ctx.arc(HX,HY,R,0,7); ctx.stroke();
+  ctx.strokeStyle='#f3a3b1'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(HX,HY,R-14,0,7); ctx.stroke();
+  for(let k=0;k<L.wheel*2;k++){ const a=V.rot+k*Math.PI/L.wheel; ctx.beginPath(); ctx.moveTo(HX,HY); ctx.lineTo(HX+R*Math.cos(a),HY+R*Math.sin(a)); ctx.stroke(); }
+  // brown legs
+  ctx.strokeStyle='#8a5a2b'; ctx.lineWidth=9; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(HX,HY); ctx.lineTo(HX-LEG,PLAT_Y+6); ctx.moveTo(HX,HY); ctx.lineTo(HX+LEG,PLAT_Y+6); ctx.stroke();
+  ctx.strokeStyle='#b07a40'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(HX-2,HY+4); ctx.lineTo(HX-LEG+2,PLAT_Y+4); ctx.moveTo(HX+2,HY+4); ctx.lineTo(HX+LEG-2,PLAT_Y+4); ctx.stroke();
+  ctx.fillStyle='#6b4420'; ctx.beginPath(); ctx.arc(HX,HY,11,0,7); ctx.fill();
+
+  // platform
+  ctx.fillStyle='#c98b52'; rr(20,PLAT_Y+2,380,12,5); ctx.fill();
+
+  // cabins
+  for(let k=0;k<L.wheel;k++){
+    const a=anchor(k), v=V.slots[k].queue[0];
+    ctx.strokeStyle='#5b6b8c'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(a.x,a.y+HANG); ctx.stroke();
+    ctx.fillStyle='#5b6b8c'; ctx.beginPath(); ctx.arc(a.x,a.y,4,0,7); ctx.fill();
+    if(!v || v.empty){ ctx.setLineDash([4,4]); ctx.strokeStyle='#8899aa'; rr(a.x-CW/2,a.y+HANG,CW,CH,10); ctx.stroke(); ctx.setLineDash([]); continue; }
+    let sc=v.appear<1? ease(v.appear) : 1; if(v.pop>0) sc=1+0.15*Math.sin((0.4-v.pop)*20);
+    const cy=a.y+HANG+CH/2;
+    ctx.save(); ctx.translate(a.x,cy); ctx.scale(sc,sc); ctx.translate(-a.x,-cy);
+    const c=COLOR_HEX[v.c];
+    ctx.fillStyle=mix(c,'w',.72); ctx.strokeStyle=c; ctx.lineWidth=3; rr(a.x-CW/2,a.y+HANG,CW,CH,10); ctx.fill(); ctx.stroke();
+    ctx.fillStyle=c; rr(a.x-CW/2-3,a.y+HANG-4,CW+6,8,4); ctx.fill();
+    for(let j=0;j<PSEATS;j++){ const sp=seatPos(k,j);
+      if(j<v.seated){ ctx.fillStyle=c; ctx.beginPath(); ctx.arc(sp.x,sp.y,5.6,0,7); ctx.fill(); ctx.fillStyle=mix(c,'w',.3); ctx.beginPath(); ctx.arc(sp.x,sp.y-2,2.6,0,7); ctx.fill(); }
+      else { ctx.fillStyle='#ffffffcc'; ctx.beginPath(); ctx.arc(sp.x,sp.y,5,0,7); ctx.fill(); }
+    }
+    ctx.restore();
+    const q1=V.slots[k].queue[1];
+    if(q1 && !q1.empty){ ctx.fillStyle=COLOR_HEX[q1.c]; ctx.strokeStyle='#fff'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(a.x+CW/2,a.y+HANG,6,0,7); ctx.fill(); ctx.stroke(); }
+  }
+
+  // HUD
+  ctx.textAlign='left'; ctx.fillStyle='#34445f'; ctx.font='bold 11px system-ui'; ctx.fillText('Sıradaki kabinler',12,22);
+  const nx=L.cabins.slice(S.qi);
+  if(!nx.length){ ctx.font='11px system-ui'; ctx.fillText('yok',12,40); }
+  nx.slice(0,8).forEach((c,i)=>{ ctx.fillStyle=COLOR_HEX[c]; rr(12+i*17,30,13,13,3); ctx.fill(); });
+  ctx.textAlign='right'; ctx.fillStyle='#34445f'; ctx.font='bold 12px system-ui'; ctx.fillText(`${V.seated} / ${V.total}`,W-12,22); ctx.font='10px system-ui'; ctx.fillText('bindi',W-12,35);
+
+
+  // dock: every slot holds one trio (3 people)
+  const used=V.dock.filter(Boolean).length;
+  ctx.textAlign='center'; ctx.fillStyle='#2f4a2a'; ctx.font='bold 11px system-ui'; ctx.fillText(`BEKLEME  ${used}/${L.cap}`,W/2,WAIT_Y-10);
+  const danger=used>=L.cap-1;
+  for(let i=0;i<L.cap;i++){ const p=waitPos(i), e=V.dock[i];
+    ctx.fillStyle=danger?'#ffe1e1':'#ffffffaa'; ctx.strokeStyle=danger?'#e35d5d':'#fff'; ctx.lineWidth=2; rr(p.x-27,WAIT_Y-2,54,42,9); ctx.fill(); ctx.stroke();
+    if(e && e.arrived){ drawTrio(p.x,p.y+2,0.9,e.color); if(e.id==null){ ctx.fillStyle='#e35d5d'; ctx.beginPath(); ctx.arc(p.x+21,WAIT_Y+4,4,0,7); ctx.fill(); } }
+  }
+
+  // board frame, exits, walls
+  const cs=L._cs, bx=L._bx, by=L._by, bw=cs*L.cols;
+  ctx.fillStyle='#7f8cc7'; rr(bx-8,by-10,bw+16,cs*L.rows+18,12); ctx.fill();
+  ctx.fillStyle='#dfe6f7'; rr(bx-3,by-3,bw+6,cs*L.rows+6,8); ctx.fill();
+  for(let x=0;x<L.cols;x++){ if(!L.exits.includes(x)) continue;
+    ctx.fillStyle='#dfe6f7'; ctx.fillRect(bx+x*cs, by-12, cs, 12);
+    ctx.fillStyle='#8fa0d6'; ctx.beginPath(); const ax=bx+x*cs+cs/2; ctx.moveTo(ax-6,by-4); ctx.lineTo(ax,by-11); ctx.lineTo(ax+6,by-4); ctx.fill(); }
+  const av=new Set(availableCells(L,S.grid));
+  for(let i=0;i<S.grid.length;i++){
+    const p=cellPos(i), v=S.grid[i];
+    if(v==='#'){ ctx.fillStyle='#7f8cc7'; rr(p.x-cs/2,p.y-cs/2,cs,cs,4); ctx.fill(); continue; }
+    ctx.fillStyle='#ffffff'; rr(p.x-cs/2+2,p.y-cs/2+2,cs-4,cs-4,7); ctx.fill();
+    if(v==null) continue;
+    const ok=av.has(i); const ox=V.shake[i]?Math.sin(V.shake[i]*60)*3:0;
+    drawTrio(p.x+ox,p.y+1,cs/44,v);
+    if(!ok){ ctx.fillStyle='rgba(40,50,90,.28)'; rr(p.x-cs/2+2,p.y-cs/2+2,cs-4,cs-4,7); ctx.fill(); }
+    if(i===hintCell){ ctx.strokeStyle='#ff9f1c'; ctx.lineWidth=3; ctx.globalAlpha=0.5+0.5*Math.sin(performance.now()/120); rr(p.x-cs/2+1,p.y-cs/2+1,cs-2,cs-2,8); ctx.stroke(); ctx.globalAlpha=1; }
+  }
+
+  // walkers
+  for(const w of V.walkers){
+    if(w.t<0){ drawPerson(w.x0,w.y0,0.7,w.color); continue; }
+    const t=ease(Math.min(1,w.t)); const tg=w.tgt();
+    const x=w.x0+(tg.x-w.x0)*t, y=w.y0+(tg.y-w.y0)*t-Math.sin(Math.PI*t)*w.arc;
+    if(w.trio) drawTrio(x,y,0.8,w.color); else drawPerson(x,y,0.7,w.color);
+  }
+  for(const p of V.parts){ ctx.globalAlpha=Math.max(0,p.life); ctx.fillStyle=p.c; ctx.fillRect(p.x-3,p.y-3,6,6); } ctx.globalAlpha=1;
+}
+
+let last=performance.now();
+function loop(now){ const dt=Math.min(0.05,(now-last)/1000); last=now; update(dt); render(); requestAnimationFrame(loop); }
+
+// ---------- UI ----------
+const ov=document.getElementById('ov');
+function showOv(t,p,b,fn){ document.getElementById('ovt').textContent=t; document.getElementById('ovp').textContent=p; const bt=document.getElementById('ovb'); bt.textContent=b; bt.onclick=fn; ov.classList.remove('hide'); }
+function hideOv(){ ov.classList.add('hide'); }
+function winOv(){ if(customLevel) showOv('Tebrikler!','Rastgele level tamamlandı.','Yeni rastgele',randomLevel);
+  else if(LI<LEVELS.length-1) showOv('Tebrikler!','Herkes dönme dolaba bindi.','Sonraki level',()=>{LI++;start(parseLevel(LEVELS[LI]));});
+  else showOv('Hepsi bitti!','Tüm level\'lar tamamlandı.','Baştan başla',()=>{LI=0;start(parseLevel(LEVELS[0]));}); }
+function randomLevel(){
+  customLevel=true;
+  const p={cols:7,rows:7,exits:2+Math.floor(Math.random()*2),wheel:4+Math.floor(Math.random()*2),total:12,colors:6,cap:5,noise:4,minRate:0.02,maxRate:0.2};
+  const lv=generateLevel(p, Math.floor(Math.random()*1e6), {tries:30, runs:80, limit:120000});
+  if(lv) start(lv);
+}
+document.getElementById('prev').onclick=()=>{ customLevel=false; LI=(LI+LEVELS.length-1)%LEVELS.length; start(parseLevel(LEVELS[LI])); };
+document.getElementById('next').onclick=()=>{ customLevel=false; LI=(LI+1)%LEVELS.length; start(parseLevel(LEVELS[LI])); };
+document.getElementById('restart').onclick=()=>start(customLevel?L:parseLevel(LEVELS[LI]));
+document.getElementById('speed').onclick=e=>{ speedMul = speedMul===1?2:speedMul===2?3:1; e.target.textContent=speedMul+'×'; };
+document.getElementById('rand').onclick=randomLevel;
+document.getElementById('hint').onclick=()=>{
+  if(over) return;
+  const sol=solve(L,S,200000);
+  if(sol && sol.length){ hintCell=sol[0]; hintT=2.5; }
+  else if(sol===null) showOv('Çıkış yok','Bu durumdan level çözülemiyor.','Yeniden başla',()=>start(customLevel?L:parseLevel(LEVELS[LI])));
+};
+
+fit(); start(parseLevel(LEVELS[0])); requestAnimationFrame(loop);
+
+</script></body></html>
